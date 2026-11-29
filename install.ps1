@@ -35,7 +35,7 @@ $engramaResultado = & {
     $COMANDO = 'irm https://raw.githubusercontent.com/sevinicius/engrama-instalador/main/install.ps1 | iex'
     if ($env:ENGRAMA_INSTALADOR_COMANDO) { $COMANDO = $env:ENGRAMA_INSTALADOR_COMANDO }
     # Versões fixadas desta edição do instalador (o publicar.cjs confere que a do Engrama é a do package.json).
-    $VERSOES = [ordered]@{ '@sevinicius/engrama' = '0.14.0-alpha.3'; '@sevinicius/delegaai' = '0.3.0' }
+    $VERSOES = [ordered]@{ '@sevinicius/engrama' = '0.14.0-alpha.4'; '@sevinicius/delegaai' = '0.3.0' }
     $REGISTRO = 'https://npm.pkg.github.com'
     $IAS = [ordered]@{ claude = '@anthropic-ai/claude-code'; codex = '@openai/codex'; gemini = '@google/gemini-cli'; opencode = 'opencode-ai' }
     # Limite de tentativas: espera depois da 1ª e da 2ª recusa; na 3ª seguida, bloqueio. Falhas com mais de 15 min são

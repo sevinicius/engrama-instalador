@@ -30,7 +30,7 @@ set -u
 
 COMANDO="${ENGRAMA_INSTALADOR_COMANDO:-curl -fsSL https://raw.githubusercontent.com/sevinicius/engrama-instalador/main/install.sh | bash}"
 # Versões fixadas desta edição do instalador (as mesmas do install.ps1; o teste do repositório confere).
-PACOTES=('@sevinicius/engrama@0.14.0-alpha.3' '@sevinicius/delegaai@0.3.0')
+PACOTES=('@sevinicius/engrama@0.14.0-alpha.4' '@sevinicius/delegaai@0.3.0')
 # Limite de tentativas (a mesma regra do install.ps1 e de scripts/licenca/limite-tentativas.cjs).
 ESPERAS=(2 10)
 MAX_FALHAS=3
