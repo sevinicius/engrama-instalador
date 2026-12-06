@@ -26,7 +26,8 @@ Quando ele pedir, cole o código de acesso e tecle Enter. O código não aparece
 
 ### macOS e Linux
 
-Precisa do Node.js 20 ou mais novo (por exemplo, pelo [nvm](https://github.com/nvm-sh/nvm)) e do git. Depois:
+Precisa do Node.js 20 ou mais novo (por exemplo, pelo [nvm](https://github.com/nvm-sh/nvm)) e do git. No macOS, se o
+git ainda não funcionar (faltam as Command Line Tools da Apple), o instalador abre a instalação delas e espera. Depois:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/sevinicius/engrama-instalador/main/install.sh | bash
@@ -36,17 +37,20 @@ curl -fsSL https://raw.githubusercontent.com/sevinicius/engrama-instalador/main/
 
 1. Pede o código de acesso (sem mostrar na tela) e confere com o registro de pacotes se ele dá acesso. Até aqui
    nada na máquina muda.
-2. Confere o Node.js 20 ou mais novo e o git. No Windows, se faltar, instala pelo `winget`.
+2. Confere o Node.js 20 ou mais novo e o git (rodando `git --version`). No Windows, se faltar, instala pelo `winget`; no
+   macOS, abre a instalação das Command Line Tools da Apple (`xcode-select --install`) e espera.
 3. Guarda a credencial de download num arquivo temporário, que é apagado no fim, com ou sem erro (o seu `.npmrc`
    não é tocado), e confere a licença.
 4. Procura a sua IA (Claude Code, Codex, Gemini CLI, OpenCode, Cursor). Se não achar nenhuma, instala o Claude Code.
 5. Para a Mente anterior, se houver, e remove do npm global o pacote antigo que fornece os mesmos comandos. Os seus
    dados, pastas e o Docker não são tocados.
-6. Instala o Engrama e o DelegaAí, nas versões que esta edição do instalador fixa.
+6. Instala o Engrama e o DelegaAí, nas versões que esta edição do instalador fixa. No npm novo (Node 26), libera só os
+   scripts de instalação necessários (`--allow-scripts`).
 7. Traz as memórias da Mente anterior (quando ela é local), ativa a licença, cria o banco da memória (embutido, sem
-   Docker), liga a memória, deixa ligando sozinha no login e conecta as suas IAs.
+   Docker), liga a memória, deixa ela religando sozinha depois de reiniciar e conecta as suas IAs.
 8. Coloca o DelegaAí dentro das suas IAs (`delegaai instalar`): skills, sub-agentes, travas e instruções sempre
-   ativas, para **todos os projetos**. E confere tudo (`delegaai doctor`).
+   ativas, para **todos os projetos** (inclusive nos perfis do Claude Code dos workers do Orca). E confere a máquina:
+   a parte da máquina do `delegaai doctor` e se a memória religa sozinha depois de reiniciar.
 
 Pode rodar de novo quando quiser: atualiza o que já está instalado e **nunca apaga a memória**.
 

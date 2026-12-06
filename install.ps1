@@ -19,13 +19,15 @@
 #   2. Node.js 20 ou mais novo (instala pelo winget se faltar).
 #   3. Credencial num arquivo npm temporário (o .npmrc da pessoa não é tocado; apagado no fim); confere as versões
 #      fixadas abaixo no registro e a licença com o verificar-acesso dessa versão. Até aqui nada do produto é instalado.
-#   4. git (instala pelo winget se faltar).
+#   4. git que funcione (`git --version`; instala pelo winget se faltar).
 #   5. A IA da pessoa: Claude Code, Codex, Gemini CLI, OpenCode ou Cursor (sem nenhuma, instala o Claude Code).
 #   6. Para os daemons e tira do npm global o pacote antigo que fornece os mesmos comandos (dados e Docker ficam).
-#   7. Instala @sevinicius/engrama e @sevinicius/delegaai nas versões fixadas, só do registro privado.
+#   7. Instala @sevinicius/engrama e @sevinicius/delegaai nas versões fixadas, só do registro privado. No npm 11.16 ou
+#      mais novo (Node 26), libera só os scripts de instalação de SCRIPTS_PERMITIDOS (o npm 12 bloqueia os outros).
 #   8. engrama instalar-acesso: transfere a Mente antiga local, ativa a licença, sobe a memória (banco embutido) e
-#      conecta as IAs; registra a memória para ligar sozinha no login.
-#   9. delegaai instalar (o DelegaAí dentro das IAs) e delegaai doctor (conferência).
+#      conecta as IAs; registra a memória para religar sozinha (tarefa agendada do engrama autostart).
+#   9. delegaai instalar (o DelegaAí dentro das IAs, inclusive nos perfis do Claude Code dos workers do Orca) e a
+#      conferência da máquina: as linhas de máquina do delegaai doctor e o religamento automático registrado.
 #
 # O código vai para os comandos só pela entrada padrão: nunca como argumento (apareceria na lista de processos)
 # nem na tela. Arquivo em UTF-8 sem BOM: com BOM, o irm | iex quebraria o primeiro comando.
@@ -35,7 +37,11 @@ $engramaResultado = & {
     $COMANDO = 'irm https://raw.githubusercontent.com/sevinicius/engrama-instalador/main/install.ps1 | iex'
     if ($env:ENGRAMA_INSTALADOR_COMANDO) { $COMANDO = $env:ENGRAMA_INSTALADOR_COMANDO }
     # Versões fixadas desta edição do instalador (o publicar.cjs confere que a do Engrama é a do package.json).
-    $VERSOES = [ordered]@{ '@sevinicius/engrama' = '0.14.0-alpha.4'; '@sevinicius/delegaai' = '0.3.0' }
+    $VERSOES = [ordered]@{ '@sevinicius/engrama' = '0.14.0-alpha.5'; '@sevinicius/delegaai' = '0.5.0' }
+    # Scripts de instalação liberados no npm 11.16+ (o mesmo no install.sh). O npm 12 bloqueia os que não estão aqui e
+    # o 11 roda com aviso. sharp: baixa o binário que o modelo de embeddings usa (sem ele a memória não carrega o
+    # modelo); protobufjs: só confere a versão; @sevinicius/engrama: o postinstall, que o instalador pula.
+    $SCRIPTS_PERMITIDOS = '@sevinicius/engrama,sharp,protobufjs'
     $REGISTRO = 'https://npm.pkg.github.com'
     $IAS = [ordered]@{ claude = '@anthropic-ai/claude-code'; codex = '@openai/codex'; gemini = '@google/gemini-cli'; opencode = 'opencode-ai' }
     # Limite de tentativas: espera depois da 1ª e da 2ª recusa; na 3ª seguida, bloqueio. Falhas com mais de 15 min são
@@ -114,6 +120,25 @@ process.stdin.on('end', () => {
 });
 '@
 
+    # Lê da entrada padrão a saída do `delegaai doctor` e imprime, recuadas, só as linhas de item (marca de ok, de falta
+    # ou de aviso) da parte da máquina: as do projeto (depois de Projeto:) ficam de fora, porque no fim da instalação não
+    # há projeto aberto. Sai 0 (tudo certo), 1 (falta algo) ou 2 (nenhum item: o doctor não rodou).
+    $JsDoctorMaquina = @'
+let texto = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (parte) => { texto += parte; });
+process.stdin.on('end', () => {
+  const itens = [];
+  for (const linha of texto.split(/\r?\n/)) {
+    const l = linha.trim();
+    if (/^Projeto:/.test(l)) break;
+    if (/^[\u2713\u2717\u26a0]/.test(l)) itens.push(l);
+  }
+  if (itens.length) process.stdout.write(itens.map((l) => '  ' + l).join('\n') + '\n');
+  process.exit(!itens.length ? 2 : itens.some((l) => l.startsWith('\u2717')) ? 1 : 0);
+});
+'@
+
     function Write-Etapa([int]$Numero, [string]$Texto) {
         Write-Host ('[{0}/9] {1}' -f $Numero, $Texto) -ForegroundColor Cyan
     }
@@ -148,6 +173,24 @@ process.stdin.on('end', () => {
         $r = Invoke-Nativo -Programa $node.Source -Argumentos @('-v') -Capturar
         if ($r.Codigo -eq 0 -and $r.Saida -match 'v(\d+)\.') { return [int]$Matches[1] }
         return 0
+    }
+
+    # O git existe E roda (`git --version`), não basta o git.exe estar no PATH.
+    function Test-Git {
+        $git = Get-Command 'git.exe' -ErrorAction SilentlyContinue
+        if (-not $git) { return $false }
+        return ((Invoke-Nativo -Programa $git.Source -Argumentos @('--version') -Capturar).Codigo -eq 0)
+    }
+
+    # npm 11.16 ou mais novo conhece --allow-scripts (num npm antigo a opção seria só um aviso de opção desconhecida).
+    function Test-NpmAllowScripts([string]$Npm) {
+        $r = Invoke-Nativo -Programa $Npm -Argumentos @('-v') -Capturar
+        $versao = @($r.Saida -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }) | Select-Object -Last 1
+        if ($r.Codigo -ne 0) { return $false }
+        if (-not ([string]$versao -match '^(\d+)\.(\d+)\.')) { return $false }
+        $maior = [int]$Matches[1]
+        $menor = [int]$Matches[2]
+        return ($maior -gt 11 -or ($maior -eq 11 -and $menor -ge 16))
     }
 
     function Update-CaminhoDaSessao {
@@ -349,6 +392,10 @@ process.stdin.on('end', () => {
             }
             $npm = $comandoNpm.Source
             $npx = $comandoNpx.Source
+            # Vazio num npm sem a opção; senão, --allow-scripts=<SCRIPTS_PERMITIDOS>.
+            $permitir = @()
+            $temAllowScripts = Test-NpmAllowScripts $npm
+            if ($temAllowScripts) { $permitir = @('--allow-scripts=' + $SCRIPTS_PERMITIDOS) }
             Write-Host ('  Node.js {0} pronto.' -f $maior)
 
             # 3. npmrc temporário (fora do .npmrc da pessoa; apagado no finally) e conferência da licença
@@ -379,7 +426,7 @@ process.stdin.on('end', () => {
                 }
                 $alvos += $alvo
             }
-            $verificado = Invoke-Nativo -Programa $npx -Argumentos @('--userconfig', $npmrc, '-y', '-p', ('@sevinicius/engrama@' + $VERSOES['@sevinicius/engrama']), 'engrama', 'verificar-acesso') -Entrada $codigo
+            $verificado = Invoke-Nativo -Programa $npx -Argumentos (@('--userconfig', $npmrc, '--loglevel=warn') + $permitir + @('-y', '-p', ('@sevinicius/engrama@' + $VERSOES['@sevinicius/engrama']), 'engrama', 'verificar-acesso')) -Entrada $codigo
             if ($verificado -ne 0) {
                 Add-FalhaTentativa | Out-Null
                 Write-Falha 'a licença foi recusada (o motivo está na linha acima).' 'Nada do Engrama foi alterado.' ('peça um código novo a quem enviou o seu acesso e rode de novo: ' + $COMANDO)
@@ -389,9 +436,9 @@ process.stdin.on('end', () => {
 
             # 4. git
             Write-Etapa 4 'Conferindo o git...'
-            if (-not (Get-Command 'git.exe' -ErrorAction SilentlyContinue)) {
+            if (-not (Test-Git)) {
                 $temWinget = Install-ComWinget 'Git.Git' 'git'
-                if (-not (Get-Command 'git.exe' -ErrorAction SilentlyContinue)) {
+                if (-not (Test-Git)) {
                     $porque = 'o winget não está disponível'
                     if ($temWinget) { $porque = 'o winget não deixou o git pronto nesta janela' }
                     Write-Falha ('o git não foi encontrado e {0}.' -f $porque) 'Nada do Engrama foi alterado (o Node.js pode ter sido instalado).' ('instale o git por https://git-scm.com, abra um PowerShell novo e rode de novo: ' + $COMANDO)
@@ -406,7 +453,9 @@ process.stdin.on('end', () => {
                 foreach ($ia in @($env:DELEGAAI_INSTALAR_IA -split ',' | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ })) {
                     if (-not $IAS.Contains($ia)) { Write-Aviso ('IA desconhecida em DELEGAAI_INSTALAR_IA: {0} (use claude, codex, gemini ou opencode)' -f $ia); continue }
                     if (Get-Command $ia -ErrorAction SilentlyContinue) { continue }
-                    if ((Invoke-Nativo -Programa $npm -Argumentos @('install', '-g', $IAS[$ia], '--no-audit', '--no-fund', '--loglevel=error')) -ne 0) {
+                    $permitirIa = @()
+                    if ($temAllowScripts) { $permitirIa = @('--allow-scripts=' + $IAS[$ia]) }
+                    if ((Invoke-Nativo -Programa $npm -Argumentos (@('install', '-g', $IAS[$ia], '--no-audit', '--no-fund', '--loglevel=error') + $permitirIa)) -ne 0) {
                         Write-Aviso ('não consegui instalar {0}; instale depois e rode: delegaai instalar' -f $IAS[$ia])
                     }
                 }
@@ -418,7 +467,9 @@ process.stdin.on('end', () => {
                 } else {
                     # Nenhuma IA na máquina: o Claude Code é a que tem a integração mais completa.
                     Write-Host '  Nenhuma IA encontrada; instalando o Claude Code...'
-                    if ((Invoke-Nativo -Programa $npm -Argumentos @('install', '-g', $IAS['claude'], '--no-audit', '--no-fund', '--loglevel=error')) -eq 0) { $achadas = @('claude') }
+                    $permitirIa = @()
+                    if ($temAllowScripts) { $permitirIa = @('--allow-scripts=' + $IAS['claude']) }
+                    if ((Invoke-Nativo -Programa $npm -Argumentos (@('install', '-g', $IAS['claude'], '--no-audit', '--no-fund', '--loglevel=error') + $permitirIa)) -eq 0) { $achadas = @('claude') }
                     else { Write-Aviso 'não consegui instalar o Claude Code; instale uma IA depois e rode: delegaai instalar' }
                 }
             }
@@ -451,7 +502,7 @@ process.stdin.on('end', () => {
 
             # 7. Instala os pacotes, só do registro privado (sem o postinstall: a configuração vem na etapa 8)
             Write-Etapa 7 ('Instalando {0}...' -f ($alvos -join ' e '))
-            $instalado = Invoke-Nativo -Programa $npm -Argumentos (@('install', '-g') + $alvos + @('--userconfig', $npmrc, '--prefix', $prefixo, '--no-audit', '--no-fund'))
+            $instalado = Invoke-Nativo -Programa $npm -Argumentos (@('install', '-g') + $alvos + @('--userconfig', $npmrc, '--prefix', $prefixo, '--no-audit', '--no-fund') + $permitir)
             if ($instalado -ne 0) {
                 Write-Falha 'a instalação dos pacotes pelo npm falhou (detalhes acima).' 'A instalação anterior pode já ter sido removida; seus dados não foram tocados.' ('confira a internet e rode de novo: ' + $COMANDO)
                 return 1
@@ -489,19 +540,34 @@ process.stdin.on('end', () => {
                 Write-Falha 'a configuração terminou com erro (detalhes acima).' 'Os pacotes já estão instalados; seus dados não foram tocados.' ('rode de novo (repetir é seguro): ' + $COMANDO)
                 return $configurado
             }
+            # Religar sozinha depois de reiniciar: a tarefa agendada do autostart (no login e a cada 5 min), em silêncio.
+            # Conferido no fim da etapa 9.
+            if ($env:DELEGAAI_SEM_AUTOSTART -ne '1') { Invoke-Nativo -Programa $engrama -Argumentos @('autostart', 'install') -Capturar | Out-Null }
+
+            # 9. DelegaAí nas IAs e conferência da máquina
+            Write-Etapa 9 'Colocando o DelegaAí nas suas IAs e conferindo a máquina...'
+            if ((Invoke-Nativo -Programa $delegaai -Argumentos @('instalar')) -ne 0) { Write-Aviso 'não consegui colocar o DelegaAí nas IAs; rode depois: delegaai instalar' }
+            $pendente = $false
+            # O doctor roda na pasta do usuário e só a parte da máquina aparece (no fim da instalação não há projeto aberto).
+            Push-Location -LiteralPath $env:USERPROFILE
+            try { $conferencia = Invoke-Nativo -Programa $delegaai -Argumentos @('doctor') -Capturar }
+            finally { Pop-Location }
+            $maquina = Invoke-Nativo -Programa $node -Argumentos @('-e', $JsDoctorMaquina) -Entrada $conferencia.Saida
+            if ($maquina -ne 0) { $pendente = $true }
+            if ($maquina -ne 0 -and $maquina -ne 1) { Write-Aviso 'não consegui conferir o DelegaAí; rode depois: delegaai doctor' }
             if ($env:DELEGAAI_SEM_AUTOSTART -eq '1') {
-                Write-Host '  Auto-start pulado (DELEGAAI_SEM_AUTOSTART=1): ligue a memória com engrama daemons up.'
-            } elseif ((Invoke-Nativo -Programa $engrama -Argumentos @('autostart', 'install') -Capturar).Codigo -ne 0) {
-                Write-Aviso 'não consegui registrar a memória para ligar sozinha no login; depois de reiniciar, rode: engrama daemons up'
+                Write-Host '  - Religar sozinha: pulado (DELEGAAI_SEM_AUTOSTART=1); depois de reiniciar, ligue a memória com: engrama daemons up'
+            } elseif ((Invoke-Nativo -Programa $engrama -Argumentos @('autostart', 'status') -Capturar).Saida -match '"installed":\s*true') {
+                Write-Host ('  {0} Memória: religa sozinha depois de reiniciar (tarefa agendada: no login e a cada 5 min)' -f [char]0x2713)
+            } else {
+                $pendente = $true
+                Write-Host ('  {0} Memória: não ficou registrada para religar sozinha; rode engrama autostart install (até lá, depois de reiniciar: engrama daemons up)' -f [char]0x2717) -ForegroundColor Yellow
             }
 
-            # 9. DelegaAí nas IAs e conferência
-            Write-Etapa 9 'Colocando o DelegaAí nas suas IAs e conferindo tudo...'
-            if ((Invoke-Nativo -Programa $delegaai -Argumentos @('instalar')) -ne 0) { Write-Aviso 'não consegui colocar o DelegaAí nas IAs; rode depois: delegaai instalar' }
-            Invoke-Nativo -Programa $delegaai -Argumentos @('doctor') | Out-Null
-
             Write-Host ''
-            Write-Host 'Pronto. Abra um terminal novo e a sua IA em qualquer projeto (uma pasta com git) e peça o que quer.' -ForegroundColor Green
+            if ($pendente) { Write-Host 'Instalado, mas falta o que está marcado acima: resolva e confira com delegaai doctor.' -ForegroundColor Yellow }
+            else { Write-Host 'Pronto.' -ForegroundColor Green }
+            Write-Host 'Abra um terminal novo e a sua IA em qualquer projeto (uma pasta com git) e peça o que quer.' -ForegroundColor Green
             Write-Host 'Painel da memória: http://127.0.0.1:7474/painel  -  ajuda: delegaai ajuda e engrama help'
             return 0
         }

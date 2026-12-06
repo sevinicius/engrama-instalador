@@ -12,17 +12,21 @@
 #   Claude Code quando não há nenhuma IA; DELEGAAI_SEM_AUTOSTART=1 não registra a memória para ligar sozinha.
 #
 # Etapas (cada uma mostra uma linha; em falha, o que falhou, se algo mudou e como retomar):
-#   1. Node.js 20 ou mais novo e git (aqui não são instalados: se faltar, explica e para).
+#   1. Node.js 20 ou mais novo e git que funcione (`git --version`: no macOS o /usr/bin/git existe sem as Command Line
+#      Tools da Apple; aí o instalador abre a instalação delas com xcode-select --install e espera). Fora isso, Node e
+#      git não são instalados aqui: se faltar, explica e para.
 #   2. Código de acesso (de ENGRAMA_ACESSO ou digitado sem aparecer na tela): credencial num arquivo npm temporário
 #      (o ~/.npmrc não é tocado; apagado no fim), as versões fixadas abaixo no registro e a licença com o
 #      verificar-acesso dessa versão. Até aqui nada na máquina muda. Limite: depois de um código recusado espera 2 s,
 #      depois do 2º 10 s; no 3º seguido, bloqueia por 15 minutos (arquivo de tentativas na pasta do usuário).
 #   3. A IA da pessoa: Claude Code, Codex, Gemini CLI, OpenCode ou Cursor (sem nenhuma, instala o Claude Code).
 #   4. Para os daemons e tira do npm global o pacote antigo que fornece os mesmos comandos (dados e Docker ficam).
-#   5. Instala @sevinicius/engrama e @sevinicius/delegaai nas versões fixadas, só do registro privado.
+#   5. Instala @sevinicius/engrama e @sevinicius/delegaai nas versões fixadas, só do registro privado. No npm 11.16 ou
+#      mais novo (Node 26), libera só os scripts de instalação de SCRIPTS_PERMITIDOS (o npm 12 bloqueia os outros).
 #   6. engrama instalar-acesso: transfere a Mente antiga local, ativa a licença, sobe a memória (banco embutido) e
-#      conecta as IAs; registra a memória para ligar sozinha.
-#   7. delegaai instalar (o DelegaAí dentro das IAs) e delegaai doctor (conferência).
+#      conecta as IAs; registra a memória para religar sozinha depois de reiniciar (crontab do engrama autostart).
+#   7. delegaai instalar (o DelegaAí dentro das IAs, inclusive nos perfis do Claude Code dos workers do Orca) e a
+#      conferência da máquina: as linhas de máquina do delegaai doctor e o religamento automático registrado.
 #
 # O código vai para os comandos só pela entrada padrão (printf é embutido do bash: não aparece na lista de processos).
 
@@ -30,7 +34,13 @@ set -u
 
 COMANDO="${ENGRAMA_INSTALADOR_COMANDO:-curl -fsSL https://raw.githubusercontent.com/sevinicius/engrama-instalador/main/install.sh | bash}"
 # Versões fixadas desta edição do instalador (as mesmas do install.ps1; o teste do repositório confere).
-PACOTES=('@sevinicius/engrama@0.14.0-alpha.4' '@sevinicius/delegaai@0.3.0')
+PACOTES=('@sevinicius/engrama@0.14.0-alpha.5' '@sevinicius/delegaai@0.5.0')
+# Scripts de instalação liberados no npm 11.16+ (o mesmo no install.ps1). O npm 12 bloqueia os que não estão aqui e o
+# 11 roda com aviso. sharp: baixa o binário que o modelo de embeddings usa (sem ele a memória não carrega o modelo);
+# protobufjs: só confere a versão; @sevinicius/engrama: o postinstall, que o instalador pula (MENTE_SKIP_POSTINSTALL).
+SCRIPTS_PERMITIDOS='@sevinicius/engrama,sharp,protobufjs'
+# Quanto esperar (s) as Command Line Tools da Apple depois de abrir a instalação delas.
+ESPERA_GIT_S="${ENGRAMA_INSTALADOR_ESPERA_GIT:-1800}"
 # Limite de tentativas (a mesma regra do install.ps1 e de scripts/licenca/limite-tentativas.cjs).
 ESPERAS=(2 10)
 MAX_FALHAS=3
@@ -101,6 +111,25 @@ process.stdin.on('end', () => {
 });
 FIM_JS
 
+# Lê da entrada padrão a saída do `delegaai doctor` e imprime, recuadas, só as linhas de item (marca de ok, de falta ou de
+# aviso) da parte da máquina: as do projeto (depois de "Projeto:") ficam de fora, porque no fim da instalação não há
+# projeto aberto. Sai 0 (tudo certo), 1 (falta algo) ou 2 (nenhum item: o doctor não rodou).
+IFS= read -r -d '' JS_DOCTOR_MAQUINA <<'FIM_JS' || true
+let texto = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (parte) => { texto += parte; });
+process.stdin.on('end', () => {
+  const itens = [];
+  for (const linha of texto.split(/\r?\n/)) {
+    const l = linha.trim();
+    if (/^Projeto:/.test(l)) break;
+    if (/^[\u2713\u2717\u26a0]/.test(l)) itens.push(l);
+  }
+  if (itens.length) process.stdout.write(itens.map((l) => '  ' + l).join('\n') + '\n');
+  process.exit(!itens.length ? 2 : itens.some((l) => l.startsWith('\u2717')) ? 1 : 0);
+});
+FIM_JS
+
 codigo=''
 pasta_npmrc=''
 npmrc=''
@@ -115,6 +144,39 @@ trap 'limpar; exit 130' INT TERM
 etapa() { printf '[%s/7] %s\n' "$1" "$2"; }
 aviso() { printf '  Aviso: %s\n' "$1"; }
 tem() { command -v "$1" >/dev/null 2>&1; }
+# O git existe E roda: no macOS o /usr/bin/git é só um atalho que falha sem as Command Line Tools da Apple.
+git_funciona() { tem git && git --version >/dev/null 2>&1; }
+
+# npm 11.16 ou mais novo conhece --allow-scripts (num npm antigo a opção seria só um aviso de opção desconhecida).
+npm_tem_allow_scripts() {
+  local v maior menor
+  v=$(npm -v 2>/dev/null | tail -n 1 | tr -d '[:space:]')
+  maior=${v%%.*}
+  menor=${v#*.}
+  menor=${menor%%.*}
+  case "$maior" in '' | *[!0-9]*) return 1 ;; esac
+  case "$menor" in '' | *[!0-9]*) return 1 ;; esac
+  [ "$maior" -gt 11 ] || { [ "$maior" -eq 11 ] && [ "$menor" -ge 16 ]; }
+}
+# Vazio num npm sem a opção; senão, --allow-scripts=<SCRIPTS_PERMITIDOS> (preenchido em conferir_acesso).
+PERMITIR=()
+npm_visto=0
+
+# macOS sem as Command Line Tools: abre a instalação delas (a janela da Apple) e espera o git funcionar.
+instalar_ferramentas_apple() {
+  printf '  O git do macOS precisa das Ferramentas de Linha de Comando da Apple (Command Line Tools).\n'
+  xcode-select --install >/dev/null 2>&1 || true
+  printf '  Abri a instalação delas: na janela da Apple, clique em "Instalar" e aceite a licença (leva alguns minutos).\n'
+  printf '  Se a janela não aparecer, rode em outro terminal: xcode-select --install\n'
+  local esperou=0
+  while [ "$esperou" -lt "$ESPERA_GIT_S" ]; do
+    if git_funciona; then printf '  Command Line Tools instaladas.\n'; return 0; fi
+    if [ $((esperou % 60)) -eq 0 ]; then printf '  Aguardando a instalação terminar... (Ctrl+C cancela; nada foi alterado)\n'; fi
+    sleep 5
+    esperou=$((esperou + 5))
+  done
+  git_funciona
+}
 
 falha() {
   printf '\nFalhou: %s\n' "$1" >&2
@@ -203,7 +265,12 @@ conferir_acesso() {
     fi
     if [ "$vista" != "${alvo##*@}" ]; then return 14; fi
   done
-  if ! entregar_codigo | npx --userconfig "$npmrc" -y -p "${PACOTES[0]}" engrama verificar-acesso; then return 16; fi
+  # Aqui (e não na etapa 1): até o código ser aceito o npm não roda, e o npm -v já grava o cache dele no temporário.
+  if [ "$npm_visto" = 0 ]; then
+    npm_visto=1
+    if npm_tem_allow_scripts; then PERMITIR=("--allow-scripts=$SCRIPTS_PERMITIDOS"); fi
+  fi
+  if ! entregar_codigo | npx --userconfig "$npmrc" --loglevel=warn ${PERMITIR[@]+"${PERMITIR[@]}"} -y -p "${PACOTES[0]}" engrama verificar-acesso; then return 16; fi
   return 0
 }
 
@@ -230,10 +297,18 @@ principal() {
     falha 'o npm não foi encontrado junto do Node.js.' 'Nada foi alterado.' "instale o npm e rode de novo: $COMANDO"
     return 1
   fi
-  if ! tem git; then
-    falha 'o git não foi encontrado.' 'Nada foi alterado.' \
-      "instale o git (macOS: xcode-select --install; Debian/Ubuntu: sudo apt install git) e rode de novo: $COMANDO"
-    return 1
+  if ! git_funciona; then
+    if [ "$(uname -s 2>/dev/null)" = 'Darwin' ]; then
+      if ! instalar_ferramentas_apple; then
+        falha 'o git ainda não funciona (faltam as Command Line Tools da Apple).' 'Nada foi alterado.' \
+          "rode xcode-select --install, termine a instalação na janela da Apple e rode de novo: $COMANDO"
+        return 1
+      fi
+    else
+      falha 'o git não foi encontrado (ou não funciona).' 'Nada foi alterado.' \
+        "instale o git (Debian/Ubuntu: sudo apt install git; Fedora: sudo dnf install git) e rode de novo: $COMANDO"
+      return 1
+    fi
   fi
   printf '  Node.js %s e git prontos.\n' "$maior"
 
@@ -319,7 +394,7 @@ principal() {
     pkg=$(pacote_da_ia "$ia")
     if [ -z "$pkg" ]; then aviso "IA desconhecida em DELEGAAI_INSTALAR_IA: $ia (use claude, codex, gemini ou opencode)"; continue; fi
     if tem "$ia"; then continue; fi
-    npm install -g "$pkg" --prefix "$prefixo" --no-audit --no-fund --loglevel=error || aviso "não consegui instalar $pkg; instale depois e rode: delegaai instalar"
+    npm install -g "$pkg" --prefix "$prefixo" --no-audit --no-fund --loglevel=error ${PERMITIR[@]+"--allow-scripts=$pkg"} || aviso "não consegui instalar $pkg; instale depois e rode: delegaai instalar"
   done
   for ia in claude codex gemini opencode cursor; do if tem "$ia"; then achadas="$achadas $ia"; fi; done
   if [ -z "$achadas" ]; then
@@ -328,7 +403,7 @@ principal() {
     else
       # Nenhuma IA na máquina: o Claude Code é a que tem a integração mais completa.
       printf '  Nenhuma IA encontrada; instalando o Claude Code...\n'
-      if npm install -g @anthropic-ai/claude-code --prefix "$prefixo" --no-audit --no-fund --loglevel=error; then achadas=' claude'
+      if npm install -g @anthropic-ai/claude-code --prefix "$prefixo" --no-audit --no-fund --loglevel=error ${PERMITIR[@]+--allow-scripts=@anthropic-ai/claude-code}; then achadas=' claude'
       else aviso 'não consegui instalar o Claude Code; instale uma IA depois e rode: delegaai instalar'; fi
     fi
   fi
@@ -364,7 +439,7 @@ principal() {
 
   # 5. Instala os pacotes, só do registro privado (sem o postinstall: a configuração vem na etapa 6)
   etapa 5 "Instalando ${PACOTES[*]}..."
-  if ! npm install -g "${PACOTES[@]}" --userconfig "$npmrc" --prefix "$prefixo" --no-audit --no-fund; then
+  if ! npm install -g "${PACOTES[@]}" --userconfig "$npmrc" --prefix "$prefixo" --no-audit --no-fund ${PERMITIR[@]+"${PERMITIR[@]}"}; then
     falha 'a instalação dos pacotes pelo npm falhou (detalhes acima).' \
       'A instalação anterior pode já ter sido removida; seus dados não foram tocados.' \
       "confira a internet (e, se o erro for de permissão, use o Node do nvm) e rode de novo: $COMANDO"
@@ -397,18 +472,37 @@ principal() {
       "rode de novo (repetir é seguro): $COMANDO"
     return "$configurado"
   fi
+  # Religar sozinha depois de reiniciar: uma forma só, o crontab do autostart (ao ligar e a cada 5 min), em silêncio.
+  # Conferido no fim da etapa 7.
+  if [ "${DELEGAAI_SEM_AUTOSTART:-}" != '1' ]; then "$engrama" autostart install >/dev/null 2>&1 || true; fi
+
+  # 7. DelegaAí nas IAs e conferência da máquina
+  etapa 7 'Colocando o DelegaAí nas suas IAs e conferindo a máquina...'
+  "$delegaai" instalar || aviso 'não consegui colocar o DelegaAí nas IAs; rode depois: delegaai instalar'
+  local pendente=0 conferencia
+  # O doctor roda na pasta do usuário e só a parte da máquina aparece (no fim da instalação não há projeto aberto).
+  conferencia=$(cd "$HOME" 2>/dev/null && "$delegaai" doctor 2>&1)
+  printf '%s\n' "$conferencia" | node -e "$JS_DOCTOR_MAQUINA"
+  case $? in
+    0) ;;
+    1) pendente=1 ;;
+    *) pendente=1; aviso 'não consegui conferir o DelegaAí; rode depois: delegaai doctor' ;;
+  esac
   if [ "${DELEGAAI_SEM_AUTOSTART:-}" = '1' ]; then
-    printf '  Auto-start pulado (DELEGAAI_SEM_AUTOSTART=1): ligue a memória com engrama daemons up.\n'
-  elif ! "$engrama" autostart install >/dev/null 2>&1; then
-    aviso 'não consegui registrar a memória para ligar sozinha; depois de reiniciar, rode: engrama daemons up'
+    printf '  - Religar sozinha: pulado (DELEGAAI_SEM_AUTOSTART=1); depois de reiniciar, ligue a memória com: engrama daemons up\n'
+  elif "$engrama" autostart status 2>/dev/null | grep -q '"installed": true'; then
+    printf '  \342\234\223 Memória: religa sozinha depois de reiniciar (crontab: ao ligar e a cada 5 min)\n'
+  else
+    pendente=1
+    printf '  \342\234\227 Memória: não ficou registrada para religar sozinha; rode engrama autostart install (até lá, depois de reiniciar: engrama daemons up)\n'
   fi
 
-  # 7. DelegaAí nas IAs e conferência
-  etapa 7 'Colocando o DelegaAí nas suas IAs e conferindo tudo...'
-  "$delegaai" instalar || aviso 'não consegui colocar o DelegaAí nas IAs; rode depois: delegaai instalar'
-  "$delegaai" doctor || true
-
-  printf '\nPronto. Abra um terminal novo e a sua IA em qualquer projeto (uma pasta com git) e peça o que quer.\n'
+  if [ "$pendente" -ne 0 ]; then
+    printf '\nInstalado, mas falta o que está marcado acima: resolva e confira com delegaai doctor.\n'
+  else
+    printf '\nPronto.\n'
+  fi
+  printf 'Abra um terminal novo e a sua IA em qualquer projeto (uma pasta com git) e peça o que quer.\n'
   printf 'Painel da memória: http://127.0.0.1:7474/painel  -  ajuda: delegaai ajuda e engrama help\n'
   return 0
 }
