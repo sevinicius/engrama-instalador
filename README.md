@@ -87,6 +87,22 @@ Defina antes de rodar (PowerShell: `$env:NOME='1'`; bash: `NOME=1 bash`):
 | `DELEGAAI_INSTALAR_IA=codex` | instala também estas IAs: `claude`, `codex`, `gemini`, `opencode` (separe por vírgula) |
 | `DELEGAAI_SEM_AUTOSTART=1` | não liga a memória sozinha no login (ligue com `engrama daemons up`) |
 | `DELEGAAI_SEM_CLAUDE=1` | se não houver nenhuma IA na máquina, não instala o Claude Code |
+| `ENGRAMA_INSTALADOR_SO_CONFERIR=1` | só confere o código, o Node.js e a licença (e se a Mente extra responde) e para, sem instalar nada |
+
+### Mente remota extra (equipe ou cliente)
+
+Além da memória local, as IAs podem ficar ligadas a uma Mente de equipe que já existe num servidor. Defina as três
+variáveis antes de rodar (ou num arquivo `.cmd` próprio, logo depois do `chcp`):
+
+| Variável | Efeito |
+|---|---|
+| `ENGRAMA_MENTE_EXTRA_URL` | endereço da Mente, `http(s)://servidor[:porta]` (sem `/mcp`) |
+| `ENGRAMA_MENTE_EXTRA_TOKEN` | o acesso **da própria pessoa** nessa Mente (nunca o de outra pessoa) |
+| `ENGRAMA_MENTE_EXTRA_NOME` | nome do servidor MCP nas IAs (padrão `mente-extra`; letras minúsculas, números, `-` e `_`) |
+
+O instalador confere as variáveis antes de tudo (com uma delas errada, para sem mudar nada) e, no fim, registra esse
+servidor no Claude Code, no Codex, no Gemini CLI, no Cursor e no OpenCode que encontrar, sem mexer na Mente local
+(servidor `engrama`). O token fica só no config de cada IA (permissão só da pessoa), nunca na tela. Repetir é seguro.
 
 ## Instalação silenciosa (scripts e ferramentas de implantação)
 

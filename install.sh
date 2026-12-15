@@ -10,6 +10,11 @@
 # Instalação silenciosa: exporte ENGRAMA_ACESSO com o código de acesso antes de rodar.
 # Opções: DELEGAAI_INSTALAR_IA=claude,codex,gemini,opencode instala essas IAs; DELEGAAI_SEM_CLAUDE=1 não instala o
 #   Claude Code quando não há nenhuma IA; DELEGAAI_SEM_AUTOSTART=1 não registra a memória para ligar sozinha.
+# Mente remota extra (opcional, além da Mente local): ENGRAMA_MENTE_EXTRA_URL (http(s)://servidor[:porta]) e
+#   ENGRAMA_MENTE_EXTRA_TOKEN (o acesso da pessoa nessa Mente), e ENGRAMA_MENTE_EXTRA_NOME (nome do servidor MCP nas IAs;
+#   padrão mente-extra). Conferidas antes de tudo; na etapa 7 as IAs encontradas ganham esse servidor.
+# Teste: ENGRAMA_INSTALADOR_SO_CONFERIR=1 para depois da etapa 2 (Node, git, código e licença; e responde se a Mente
+#   extra está no ar) sem instalar nada do produto.
 #
 # Etapas (cada uma mostra uma linha; em falha, o que falhou, se algo mudou e como retomar):
 #   1. Node.js 20 ou mais novo e git que funcione (`git --version`: no macOS o /usr/bin/git existe sem as Command Line
@@ -34,7 +39,7 @@ set -u
 
 COMANDO="${ENGRAMA_INSTALADOR_COMANDO:-curl -fsSL https://raw.githubusercontent.com/sevinicius/engrama-instalador/main/install.sh | bash}"
 # Versões fixadas desta edição do instalador (as mesmas do install.ps1; o teste do repositório confere).
-PACOTES=('@sevinicius/engrama@0.14.0-alpha.5' '@sevinicius/delegaai@0.5.0')
+PACOTES=('@sevinicius/engrama@0.14.0-alpha.7' '@sevinicius/delegaai@0.5.0')
 # Scripts de instalação liberados no npm 11.16+ (o mesmo no install.ps1). O npm 12 bloqueia os que não estão aqui e o
 # 11 roda com aviso. sharp: baixa o binário que o modelo de embeddings usa (sem ele a memória não carrega o modelo);
 # protobufjs: só confere a versão; @sevinicius/engrama: o postinstall, que o instalador pula (MENTE_SKIP_POSTINSTALL).
@@ -130,6 +135,99 @@ process.stdin.on('end', () => {
 });
 FIM_JS
 
+# Liga as IAs da pessoa a uma Mente remota extra (além da local), com o nome de servidor MCP próprio: usa os leitores de
+# config do pacote instalado em argv[1] (JSON com BOM, recuo e números preservados; bloco com marcadores no TOML do
+# Codex). Endereço, token e nome vêm do ambiente (ENGRAMA_MENTE_EXTRA_URL, _TOKEN, _NOME): o token nunca é argumento
+# nem aparece na tela. Faz cópia <arquivo>.bak-mente-extra-<data> antes de mudar um arquivo que existia e grava com
+# permissão 0600. Imprime uma linha por IA presente: <ia> ok|ilegivel|erro. Sai 0 (todas ok), 1 (alguma falhou), 2
+# (endereço, token ou nome inválidos; nada mudou) ou 3 (nenhuma IA presente).
+IFS= read -r -d '' JS_MENTE_EXTRA <<'FIM_JS' || true
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const pacote = process.argv[1];
+const env = process.env;
+const nome = String(env.ENGRAMA_MENTE_EXTRA_NOME || 'mente-extra').trim();
+const token = String(env.ENGRAMA_MENTE_EXTRA_TOKEN || '').trim();
+const base = String(env.ENGRAMA_MENTE_EXTRA_URL || '').trim().replace(/\/+$/, '').replace(/\/mcp$/, '');
+let valida = false;
+try {
+  const u = new URL(base);
+  valida = (u.protocol === 'http:' || u.protocol === 'https:') && !!u.hostname && !u.username && !u.password && !u.search && !u.hash;
+} catch (_) { valida = false; }
+if (!valida || !/^[a-z0-9][a-z0-9_-]{0,39}$/.test(nome) || nome === 'engrama' || !/^[A-Za-z0-9._~+\/=-]{8,500}$/.test(token)) process.exit(2);
+const { lerJson, escreverJson } = require(path.join(pacote, 'scripts', 'conectar', 'adaptadores.cjs'));
+const { aplicarBloco, removerBloco } = require(path.join(pacote, 'scripts', 'conectar', 'regras.cjs'));
+const mcp = base + '/mcp';
+const cabecalho = { Authorization: 'Bearer ' + token };
+const casa = os.homedir();
+const existe = (p) => { try { return fs.existsSync(p); } catch (_) { return false; } };
+const ler = (arquivo) => { try { return fs.readFileSync(arquivo, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } };
+const carimbo = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
+function gravar(arquivo, original, novo) {
+  if (original === novo) return;
+  fs.mkdirSync(path.dirname(arquivo), { recursive: true });
+  if (original !== null) fs.copyFileSync(arquivo, arquivo + '.bak-mente-extra-' + carimbo);
+  const temporario = arquivo + '.tmp-mente-extra-' + process.pid;
+  fs.writeFileSync(temporario, novo, { mode: 0o600 });
+  fs.renameSync(temporario, arquivo);
+  if (process.platform !== 'win32') fs.chmodSync(arquivo, 0o600);
+}
+function emJson(arquivo, chave, entrada) {
+  const original = ler(arquivo);
+  const lido = lerJson(original);
+  if (!lido.ok) return 'ilegivel';
+  let alvo = lido.dados;
+  for (const parte of chave.split('.')) {
+    if (alvo[parte] === undefined) alvo[parte] = {};
+    if (!alvo[parte] || typeof alvo[parte] !== 'object' || Array.isArray(alvo[parte])) return 'ilegivel';
+    alvo = alvo[parte];
+  }
+  alvo[nome] = entrada;
+  gravar(arquivo, original, escreverJson(lido));
+  return 'ok';
+}
+function emToml(arquivo) {
+  const original = ler(arquivo);
+  const marcas = { inicio: '# engrama-mente-extra:' + nome + ':start', fim: '# engrama-mente-extra:' + nome + ':end' };
+  const fora = original === null ? '' : removerBloco(original, marcas).texto;
+  const manual = fora.split(/\r?\n/).some((linha) => {
+    const l = linha.replace(/[\s\x22\x27]/g, '');
+    return ['[mcp_servers.' + nome + ']', '[mcp_servers.' + nome + '.', 'mcp_servers.' + nome + '=', 'mcp_servers.' + nome + '.'].some((p) => l.startsWith(p));
+  });
+  if (manual) return 'ilegivel';
+  const q = (s) => JSON.stringify(String(s));
+  const linhas = ['[mcp_servers.' + nome + ']', 'command = ' + q(process.execPath),
+    'args = [' + q(path.join(pacote, 'scripts', 'memory-mcp-remote.cjs')) + ']', '', '[mcp_servers.' + nome + '.env]',
+    'IA_MENTE_MEMORY_URL = ' + q(base), 'IA_MENTE_MEMORY_TOKEN = ' + q(token), 'ENGRAMA_IA = ' + q('codex')];
+  gravar(arquivo, original, aplicarBloco(original, linhas.join('\n'), marcas));
+  return 'ok';
+}
+const dirClaude = env.CLAUDE_CONFIG_DIR || '';
+const dirCodex = env.CODEX_HOME || path.join(casa, '.codex');
+const dirOpencode = env.XDG_CONFIG_HOME ? path.join(env.XDG_CONFIG_HOME, 'opencode') : path.join(casa, '.config', 'opencode');
+const arqOpencode = existe(path.join(dirOpencode, 'opencode.json')) || !existe(path.join(dirOpencode, 'opencode.jsonc')) ? 'opencode.json' : 'opencode.jsonc';
+const ias = [
+  ['claude', dirClaude ? existe(dirClaude) : existe(path.join(casa, '.claude.json')) || existe(path.join(casa, '.claude')),
+    () => emJson(path.join(dirClaude || casa, '.claude.json'), 'mcpServers', { type: 'http', url: mcp, headers: cabecalho })],
+  ['codex', existe(dirCodex), () => emToml(path.join(dirCodex, 'config.toml'))],
+  ['gemini', existe(path.join(casa, '.gemini')), () => emJson(path.join(casa, '.gemini', 'settings.json'), 'mcpServers', { httpUrl: mcp, headers: cabecalho })],
+  ['cursor', existe(path.join(casa, '.cursor')), () => emJson(path.join(casa, '.cursor', 'mcp.json'), 'mcpServers', { url: mcp, headers: cabecalho })],
+  ['opencode', existe(dirOpencode), () => emJson(path.join(dirOpencode, arqOpencode), 'mcp.servers', { type: 'remote', url: mcp, headers: cabecalho, oauth: false, codemode: false })],
+];
+let presentes = 0;
+let falhou = false;
+for (const [ia, presente, aplicar] of ias) {
+  if (!presente) continue;
+  presentes++;
+  let r = 'erro';
+  try { r = aplicar(); } catch (_) { r = 'erro'; }
+  if (r !== 'ok') falhou = true;
+  process.stdout.write(ia + ' ' + r + '\n');
+}
+process.exit(!presentes ? 3 : falhou ? 1 : 0);
+FIM_JS
+
 codigo=''
 pasta_npmrc=''
 npmrc=''
@@ -144,6 +242,49 @@ trap 'limpar; exit 130' INT TERM
 etapa() { printf '[%s/7] %s\n' "$1" "$2"; }
 aviso() { printf '  Aviso: %s\n' "$1"; }
 tem() { command -v "$1" >/dev/null 2>&1; }
+# Mente remota extra (opcional): ENGRAMA_MENTE_EXTRA_URL e ENGRAMA_MENTE_EXTRA_TOKEN, e o nome do servidor MCP em
+# ENGRAMA_MENTE_EXTRA_NOME (padrão mente-extra). As mesmas regras do install.ps1. Imprime o problema (vazio = em ordem);
+# em ordem, deixa MENTE_EXTRA_URL (sem / no fim nem /mcp) e MENTE_EXTRA_NOME (MENTE_EXTRA_URL vazia = não configurada).
+# Chame sem $(...) (num subshell as variáveis se perderiam): a mensagem vai para MENTE_EXTRA_PROBLEMA.
+MENTE_EXTRA_URL=''
+MENTE_EXTRA_NOME=''
+MENTE_EXTRA_PROBLEMA=''
+conferir_mente_extra() {
+  local url="${ENGRAMA_MENTE_EXTRA_URL:-}" token="${ENGRAMA_MENTE_EXTRA_TOKEN:-}" nome="${ENGRAMA_MENTE_EXTRA_NOME:-mente-extra}"
+  url=$(printf '%s' "$url" | tr -d '[:space:]')
+  token=$(printf '%s' "$token" | tr -d '[:space:]')
+  nome=$(printf '%s' "$nome" | tr -d '[:space:]')
+  if [ -z "$url" ] && [ -z "$token" ]; then return 0; fi
+  if [ -z "$url" ]; then MENTE_EXTRA_PROBLEMA='ENGRAMA_MENTE_EXTRA_TOKEN foi definido sem ENGRAMA_MENTE_EXTRA_URL.'; return 0; fi
+  if [ -z "$token" ]; then MENTE_EXTRA_PROBLEMA='ENGRAMA_MENTE_EXTRA_URL foi definido sem ENGRAMA_MENTE_EXTRA_TOKEN.'; return 0; fi
+  while [ "${url%/}" != "$url" ]; do url=${url%/}; done
+  url=${url%/mcp}
+  while [ "${url%/}" != "$url" ]; do url=${url%/}; done
+  if ! [[ "$url" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$ ]]; then
+    MENTE_EXTRA_PROBLEMA='ENGRAMA_MENTE_EXTRA_URL não é um endereço http(s)://servidor[:porta] válido.'; return 0
+  fi
+  if ! [[ "$token" =~ ^[A-Za-z0-9._~+/=-]{8,500}$ ]]; then MENTE_EXTRA_PROBLEMA='ENGRAMA_MENTE_EXTRA_TOKEN não tem o formato de um token.'; return 0; fi
+  if ! [[ "$nome" =~ ^[a-z0-9][a-z0-9_-]{0,39}$ ]] || [ "$nome" = 'engrama' ]; then
+    MENTE_EXTRA_PROBLEMA='ENGRAMA_MENTE_EXTRA_NOME só aceita letras minúsculas, números, - e _ (e não pode ser engrama).'; return 0
+  fi
+  MENTE_EXTRA_URL=$url
+  MENTE_EXTRA_NOME=$nome
+}
+# A Mente extra responde? Só /healthz, pelo node (sem o token; nada é baixado): 2xx, ou 401/403 de um servidor que quer
+# token até no /healthz, conta como no ar.
+mente_extra_responde() {
+  MENTE_EXTRA_HEALTHZ="$MENTE_EXTRA_URL/healthz" node -e '
+const url = process.env.MENTE_EXTRA_HEALTHZ;
+const cliente = require(url.startsWith("https:") ? "https" : "http");
+const pedido = cliente.get(url, { timeout: 20000 }, (r) => {
+  r.resume();
+  process.exit((r.statusCode >= 200 && r.statusCode < 300) || r.statusCode === 401 || r.statusCode === 403 ? 0 : 1);
+});
+pedido.on("timeout", () => pedido.destroy());
+pedido.on("error", () => process.exit(1));
+' >/dev/null 2>&1
+}
+
 # O git existe E roda: no macOS o /usr/bin/git é só um atalho que falha sem as Command Line Tools da Apple.
 git_funciona() { tem git && git --version >/dev/null 2>&1; }
 
@@ -278,6 +419,13 @@ principal() {
   printf '\nInstalador do DelegaAí + Engrama\n\n'
   local pasta_inicial
   pasta_inicial=$(pwd)
+  # Mente remota extra: conferida antes de tudo (um endereço ou token errado no arquivo não instala pela metade).
+  conferir_mente_extra
+  if [ -n "$MENTE_EXTRA_PROBLEMA" ]; then
+    falha "a Mente extra está mal configurada: $MENTE_EXTRA_PROBLEMA" 'Nada foi alterado.' \
+      "corrija as variáveis ENGRAMA_MENTE_EXTRA_* e rode de novo: $COMANDO"
+    return 1
+  fi
 
   # 1. Node.js e git (só confere)
   etapa 1 'Conferindo o Node.js (versão 20 ou mais nova) e o git...'
@@ -367,6 +515,15 @@ principal() {
   done
   limpar_tentativas
   printf '  Código aceito.\n'
+  if [ "${ENGRAMA_INSTALADOR_SO_CONFERIR:-}" = '1' ]; then
+    # Modo de teste: Node, git, código e licença conferidos; nada do produto é instalado.
+    if [ -n "$MENTE_EXTRA_URL" ]; then
+      if mente_extra_responde; then printf '  Mente extra (%s): respondeu em %s.\n' "$MENTE_EXTRA_NOME" "$MENTE_EXTRA_URL"
+      else aviso "a Mente extra ($MENTE_EXTRA_NOME) não respondeu em $MENTE_EXTRA_URL."; fi
+    fi
+    printf '\nConferência pronta (ENGRAMA_INSTALADOR_SO_CONFERIR=1): Node.js, git, código e licença em ordem. Nada foi instalado.\n'
+    return 0
+  fi
 
   # npm global sem sudo: se a pasta global não é gravável, usa ~/.npm-global (e avisa para pôr no PATH).
   local prefixo raiz
@@ -480,6 +637,27 @@ principal() {
   etapa 7 'Colocando o DelegaAí nas suas IAs e conferindo a máquina...'
   "$delegaai" instalar || aviso 'não consegui colocar o DelegaAí nas IAs; rode depois: delegaai instalar'
   local pendente=0 conferencia
+  if [ -n "$MENTE_EXTRA_URL" ]; then
+    # Mente remota extra nas IAs (o token vai pelo ambiente que o node herda, nunca como argumento).
+    mente_extra_responde || aviso "a Mente extra ($MENTE_EXTRA_NOME) não respondeu agora em $MENTE_EXTRA_URL; as IAs ficam ligadas a ela mesmo assim."
+    local extra codigo_extra ligadas='' ia resultado nome_ia
+    extra=$(node -e "$JS_MENTE_EXTRA" "$raiz/@sevinicius/engrama" 2>/dev/null)
+    codigo_extra=$?
+    while read -r ia resultado; do
+      case "$ia" in
+        claude) nome_ia='Claude Code' ;; codex) nome_ia='Codex' ;; gemini) nome_ia='Gemini CLI' ;; cursor) nome_ia='Cursor' ;;
+        opencode) nome_ia='OpenCode' ;; *) continue ;;
+      esac
+      case "$resultado" in
+        ok) ligadas="${ligadas:+$ligadas, }$nome_ia" ;;
+        ilegivel) aviso "$nome_ia: a configuração não pôde ser lida (JSON/TOML com comentários ou entrada $MENTE_EXTRA_NOME escrita à mão); a Mente extra não foi ligada nela." ;;
+        *) aviso "$nome_ia: não consegui gravar a configuração da Mente extra." ;;
+      esac
+    done <<< "$extra"
+    if [ -n "$ligadas" ]; then printf '  \342\234\223 Mente extra (%s, %s): ligada em %s\n' "$MENTE_EXTRA_NOME" "$MENTE_EXTRA_URL" "$ligadas"; fi
+    if [ "$codigo_extra" -eq 3 ]; then aviso 'nenhuma IA encontrada para ligar a Mente extra; instale uma IA e rode o instalador de novo.'; fi
+    if [ "$codigo_extra" -ne 0 ]; then pendente=1; fi
+  fi
   # O doctor roda na pasta do usuário e só a parte da máquina aparece (no fim da instalação não há projeto aberto).
   conferencia=$(cd "$HOME" 2>/dev/null && "$delegaai" doctor 2>&1)
   printf '%s\n' "$conferencia" | node -e "$JS_DOCTOR_MAQUINA"

@@ -11,13 +11,19 @@
 # Opções (antes de rodar): DELEGAAI_INSTALAR_IA=claude,codex,gemini,opencode instala essas IAs;
 #   DELEGAAI_SEM_CLAUDE=1 não instala o Claude Code quando não há nenhuma IA; DELEGAAI_SEM_AUTOSTART=1 não registra a
 #   memória para ligar sozinha no login.
+# Mente remota extra (opcional, além da Mente local): ENGRAMA_MENTE_EXTRA_URL (http(s)://servidor[:porta]) e
+#   ENGRAMA_MENTE_EXTRA_TOKEN (o acesso da pessoa nessa Mente), e ENGRAMA_MENTE_EXTRA_NOME (nome do servidor MCP nas
+#   IAs; padrão mente-extra). Conferidas antes de tudo; na etapa 9 as IAs encontradas ganham esse servidor.
+# Teste: ENGRAMA_INSTALADOR_SO_CONFERIR=1 para depois da etapa 3 (código, Node.js e licença; e responde se a Mente
+#   extra está no ar) sem instalar nada do produto.
 #
 # Etapas, nesta ordem (cada uma mostra uma linha; em falha, o que falhou, se algo mudou e como retomar):
 #   1. Código de acesso: formato, credencial na lista permitida e acesso aos pacotes no registro (só metadados; nada é
 #      baixado nem instalado). Limite: depois de um código recusado espera 2 s, depois do 2º 10 s; no 3º seguido, bloqueia
 #      por 15 minutos (arquivo de tentativas na pasta do usuário).
 #   2. Node.js 20 ou mais novo (instala pelo winget se faltar).
-#   3. Credencial num arquivo npm temporário (o .npmrc da pessoa não é tocado; apagado no fim); confere as versões
+#   3. Credencial num arquivo npm temporário (o .npmrc da pessoa não é tocado; apagado no fim; a pasta temporária vai
+#      pelo caminho longo, ver Get-PastaTemporaria); confere as versões
 #      fixadas abaixo no registro e a licença com o verificar-acesso dessa versão. Até aqui nada do produto é instalado.
 #   4. git que funcione (`git --version`; instala pelo winget se faltar).
 #   5. A IA da pessoa: Claude Code, Codex, Gemini CLI, OpenCode ou Cursor (sem nenhuma, instala o Claude Code).
@@ -26,8 +32,9 @@
 #      mais novo (Node 26), libera só os scripts de instalação de SCRIPTS_PERMITIDOS (o npm 12 bloqueia os outros).
 #   8. engrama instalar-acesso: transfere a Mente antiga local, ativa a licença, sobe a memória (banco embutido) e
 #      conecta as IAs; registra a memória para religar sozinha (tarefa agendada do engrama autostart).
-#   9. delegaai instalar (o DelegaAí dentro das IAs, inclusive nos perfis do Claude Code dos workers do Orca) e a
-#      conferência da máquina: as linhas de máquina do delegaai doctor e o religamento automático registrado.
+#   9. delegaai instalar (o DelegaAí dentro das IAs, inclusive nos perfis do Claude Code dos workers do Orca), a Mente
+#      extra nas IAs (se configurada) e a conferência da máquina: as linhas de máquina do delegaai doctor e o
+#      religamento automático registrado.
 #
 # O código vai para os comandos só pela entrada padrão: nunca como argumento (apareceria na lista de processos)
 # nem na tela. Arquivo em UTF-8 sem BOM: com BOM, o irm | iex quebraria o primeiro comando.
@@ -37,7 +44,7 @@ $engramaResultado = & {
     $COMANDO = 'irm https://raw.githubusercontent.com/sevinicius/engrama-instalador/main/install.ps1 | iex'
     if ($env:ENGRAMA_INSTALADOR_COMANDO) { $COMANDO = $env:ENGRAMA_INSTALADOR_COMANDO }
     # Versões fixadas desta edição do instalador (o publicar.cjs confere que a do Engrama é a do package.json).
-    $VERSOES = [ordered]@{ '@sevinicius/engrama' = '0.14.0-alpha.5'; '@sevinicius/delegaai' = '0.5.0' }
+    $VERSOES = [ordered]@{ '@sevinicius/engrama' = '0.14.0-alpha.7'; '@sevinicius/delegaai' = '0.5.0' }
     # Scripts de instalação liberados no npm 11.16+ (o mesmo no install.sh). O npm 12 bloqueia os que não estão aqui e
     # o 11 roda com aviso. sharp: baixa o binário que o modelo de embeddings usa (sem ele a memória não carrega o
     # modelo); protobufjs: só confere a versão; @sevinicius/engrama: o postinstall, que o instalador pula.
@@ -139,6 +146,99 @@ process.stdin.on('end', () => {
 });
 '@
 
+    # Liga as IAs da pessoa a uma Mente remota extra (além da local), com o nome de servidor MCP próprio: usa os leitores
+    # de config do pacote instalado em argv[1] (JSON com BOM, recuo e números preservados; bloco com marcadores no
+    # TOML do Codex). Endereço, token e nome vêm do ambiente (ENGRAMA_MENTE_EXTRA_URL, _TOKEN, _NOME): o token nunca é
+    # argumento nem aparece na tela. Faz cópia <arquivo>.bak-mente-extra-<data> antes de mudar um arquivo que existia e
+    # grava com permissão 0600. Imprime uma linha por IA presente: <ia> ok|ilegivel|erro. Sai 0 (todas ok), 1 (alguma
+    # falhou), 2 (endereço, token ou nome inválidos; nada mudou) ou 3 (nenhuma IA presente).
+    $JsMenteExtra = @'
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const pacote = process.argv[1];
+const env = process.env;
+const nome = String(env.ENGRAMA_MENTE_EXTRA_NOME || 'mente-extra').trim();
+const token = String(env.ENGRAMA_MENTE_EXTRA_TOKEN || '').trim();
+const base = String(env.ENGRAMA_MENTE_EXTRA_URL || '').trim().replace(/\/+$/, '').replace(/\/mcp$/, '');
+let valida = false;
+try {
+  const u = new URL(base);
+  valida = (u.protocol === 'http:' || u.protocol === 'https:') && !!u.hostname && !u.username && !u.password && !u.search && !u.hash;
+} catch (_) { valida = false; }
+if (!valida || !/^[a-z0-9][a-z0-9_-]{0,39}$/.test(nome) || nome === 'engrama' || !/^[A-Za-z0-9._~+\/=-]{8,500}$/.test(token)) process.exit(2);
+const { lerJson, escreverJson } = require(path.join(pacote, 'scripts', 'conectar', 'adaptadores.cjs'));
+const { aplicarBloco, removerBloco } = require(path.join(pacote, 'scripts', 'conectar', 'regras.cjs'));
+const mcp = base + '/mcp';
+const cabecalho = { Authorization: 'Bearer ' + token };
+const casa = os.homedir();
+const existe = (p) => { try { return fs.existsSync(p); } catch (_) { return false; } };
+const ler = (arquivo) => { try { return fs.readFileSync(arquivo, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } };
+const carimbo = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
+function gravar(arquivo, original, novo) {
+  if (original === novo) return;
+  fs.mkdirSync(path.dirname(arquivo), { recursive: true });
+  if (original !== null) fs.copyFileSync(arquivo, arquivo + '.bak-mente-extra-' + carimbo);
+  const temporario = arquivo + '.tmp-mente-extra-' + process.pid;
+  fs.writeFileSync(temporario, novo, { mode: 0o600 });
+  fs.renameSync(temporario, arquivo);
+  if (process.platform !== 'win32') fs.chmodSync(arquivo, 0o600);
+}
+function emJson(arquivo, chave, entrada) {
+  const original = ler(arquivo);
+  const lido = lerJson(original);
+  if (!lido.ok) return 'ilegivel';
+  let alvo = lido.dados;
+  for (const parte of chave.split('.')) {
+    if (alvo[parte] === undefined) alvo[parte] = {};
+    if (!alvo[parte] || typeof alvo[parte] !== 'object' || Array.isArray(alvo[parte])) return 'ilegivel';
+    alvo = alvo[parte];
+  }
+  alvo[nome] = entrada;
+  gravar(arquivo, original, escreverJson(lido));
+  return 'ok';
+}
+function emToml(arquivo) {
+  const original = ler(arquivo);
+  const marcas = { inicio: '# engrama-mente-extra:' + nome + ':start', fim: '# engrama-mente-extra:' + nome + ':end' };
+  const fora = original === null ? '' : removerBloco(original, marcas).texto;
+  const manual = fora.split(/\r?\n/).some((linha) => {
+    const l = linha.replace(/[\s\x22\x27]/g, '');
+    return ['[mcp_servers.' + nome + ']', '[mcp_servers.' + nome + '.', 'mcp_servers.' + nome + '=', 'mcp_servers.' + nome + '.'].some((p) => l.startsWith(p));
+  });
+  if (manual) return 'ilegivel';
+  const q = (s) => JSON.stringify(String(s));
+  const linhas = ['[mcp_servers.' + nome + ']', 'command = ' + q(process.execPath),
+    'args = [' + q(path.join(pacote, 'scripts', 'memory-mcp-remote.cjs')) + ']', '', '[mcp_servers.' + nome + '.env]',
+    'IA_MENTE_MEMORY_URL = ' + q(base), 'IA_MENTE_MEMORY_TOKEN = ' + q(token), 'ENGRAMA_IA = ' + q('codex')];
+  gravar(arquivo, original, aplicarBloco(original, linhas.join('\n'), marcas));
+  return 'ok';
+}
+const dirClaude = env.CLAUDE_CONFIG_DIR || '';
+const dirCodex = env.CODEX_HOME || path.join(casa, '.codex');
+const dirOpencode = env.XDG_CONFIG_HOME ? path.join(env.XDG_CONFIG_HOME, 'opencode') : path.join(casa, '.config', 'opencode');
+const arqOpencode = existe(path.join(dirOpencode, 'opencode.json')) || !existe(path.join(dirOpencode, 'opencode.jsonc')) ? 'opencode.json' : 'opencode.jsonc';
+const ias = [
+  ['claude', dirClaude ? existe(dirClaude) : existe(path.join(casa, '.claude.json')) || existe(path.join(casa, '.claude')),
+    () => emJson(path.join(dirClaude || casa, '.claude.json'), 'mcpServers', { type: 'http', url: mcp, headers: cabecalho })],
+  ['codex', existe(dirCodex), () => emToml(path.join(dirCodex, 'config.toml'))],
+  ['gemini', existe(path.join(casa, '.gemini')), () => emJson(path.join(casa, '.gemini', 'settings.json'), 'mcpServers', { httpUrl: mcp, headers: cabecalho })],
+  ['cursor', existe(path.join(casa, '.cursor')), () => emJson(path.join(casa, '.cursor', 'mcp.json'), 'mcpServers', { url: mcp, headers: cabecalho })],
+  ['opencode', existe(dirOpencode), () => emJson(path.join(dirOpencode, arqOpencode), 'mcp.servers', { type: 'remote', url: mcp, headers: cabecalho, oauth: false, codemode: false })],
+];
+let presentes = 0;
+let falhou = false;
+for (const [ia, presente, aplicar] of ias) {
+  if (!presente) continue;
+  presentes++;
+  let r = 'erro';
+  try { r = aplicar(); } catch (_) { r = 'erro'; }
+  if (r !== 'ok') falhou = true;
+  process.stdout.write(ia + ' ' + r + '\n');
+}
+process.exit(!presentes ? 3 : falhou ? 1 : 0);
+'@
+
     function Write-Etapa([int]$Numero, [string]$Texto) {
         Write-Host ('[{0}/9] {1}' -f $Numero, $Texto) -ForegroundColor Cyan
     }
@@ -151,6 +251,67 @@ process.stdin.on('end', () => {
     }
 
     function Write-Aviso([string]$Texto) { Write-Host ('  Aviso: ' + $Texto) -ForegroundColor Yellow }
+
+    # Pasta temporária pelo caminho longo. Com acento ou espaço no nome do usuário, o Windows põe o TEMP em nome curto
+    # 8.3 (C:\Users\USURIO~1 para C:\Users\USUÁRIO) e, quando o nome curto é maior que o longo, o Windows PowerShell 5.1
+    # se perde nele: Push-Location e Remove-Item falham com "Não existe um objeto no caminho especificado
+    # C:\Users\USURIO~1" (o FileSystemProvider confunde a expansão do nome curto com um caminho que encolheu). O .NET
+    # devolve o caminho longo, que o PowerShell entende.
+    function Get-PastaTemporaria {
+        $base = $env:TEMP
+        if (-not $base) { $base = [IO.Path]::GetTempPath() }
+        try {
+            $longo = [IO.Path]::GetFullPath($base)
+            if ([IO.Directory]::Exists($longo)) { $base = $longo }
+        } catch { }
+        return $base
+    }
+
+    # Apaga a pasta temporária pelo .NET (sem o FileSystemProvider do PowerShell, ver Get-PastaTemporaria). Nunca
+    # derruba o instalador: se não conseguir, apaga ao menos o npmrc (a credencial) e avisa.
+    function Remove-PastaTemporaria([string]$Pasta) {
+        if (-not $Pasta) { return }
+        try {
+            if ([IO.Directory]::Exists($Pasta)) { [IO.Directory]::Delete($Pasta, $true) }
+            return
+        } catch { }
+        try { [IO.File]::Delete((Join-Path $Pasta 'npmrc')) } catch { }
+        try { Write-Aviso ('não consegui apagar a pasta temporária {0}; apague-a quando puder.' -f $Pasta) } catch { }
+    }
+
+    # Mente remota extra (opcional): ENGRAMA_MENTE_EXTRA_URL e ENGRAMA_MENTE_EXTRA_TOKEN, e o nome do servidor MCP em
+    # ENGRAMA_MENTE_EXTRA_NOME (padrão mente-extra). As mesmas regras do trecho JsMenteExtra. Devolve $null (não
+    # configurada), um objeto com Url e Nome, ou um texto com o problema.
+    function Get-MenteExtra {
+        $url = [string]$env:ENGRAMA_MENTE_EXTRA_URL
+        $token = [string]$env:ENGRAMA_MENTE_EXTRA_TOKEN
+        if (-not $url.Trim() -and -not $token.Trim()) { return $null }
+        if (-not $url.Trim()) { return 'ENGRAMA_MENTE_EXTRA_TOKEN foi definido sem ENGRAMA_MENTE_EXTRA_URL.' }
+        if (-not $token.Trim()) { return 'ENGRAMA_MENTE_EXTRA_URL foi definido sem ENGRAMA_MENTE_EXTRA_TOKEN.' }
+        $base = ($url.Trim() -replace '/+$', '') -replace '/mcp$', ''
+        $u = $null
+        if (-not [Uri]::TryCreate($base, [UriKind]::Absolute, [ref]$u) -or ($u.Scheme -ne 'http' -and $u.Scheme -ne 'https') -or -not $u.Host -or $u.UserInfo -or $u.Query -or $u.Fragment) {
+            return 'ENGRAMA_MENTE_EXTRA_URL não é um endereço http(s)://servidor[:porta] válido.'
+        }
+        if ($token.Trim() -cnotmatch '^[A-Za-z0-9._~+/=-]{8,500}$') { return 'ENGRAMA_MENTE_EXTRA_TOKEN não tem o formato de um token.' }
+        $nome = 'mente-extra'
+        if ($env:ENGRAMA_MENTE_EXTRA_NOME) { $nome = $env:ENGRAMA_MENTE_EXTRA_NOME.Trim() }
+        if ($nome -cnotmatch '^[a-z0-9][a-z0-9_-]{0,39}$' -or $nome -eq 'engrama') { return 'ENGRAMA_MENTE_EXTRA_NOME só aceita letras minúsculas, números, - e _ (e não pode ser engrama).' }
+        return [pscustomobject]@{ Url = $base; Nome = $nome }
+    }
+
+    # A Mente extra responde? Só /healthz (sem o token: ele não sai daqui por esta conferência).
+    function Test-MenteExtra([string]$Url) {
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri ($Url + '/healthz') -TimeoutSec 20 | Out-Null
+            return $true
+        } catch {
+            $status = 0
+            try { $status = [int]$_.Exception.Response.StatusCode } catch { $status = 0 }
+            # Respondeu, mas quer token também no /healthz: o servidor está no ar.
+            return (@(401, 403) -contains $status)
+        }
+    }
 
     # Roda um programa nativo. O PowerShell 5.1 não para em código de saída de programa nativo (nem com 'Stop') e,
     # com 'Stop', transforma stderr redirecionado em erro: por isso 'Continue' aqui e o código de saída devolvido.
@@ -319,6 +480,12 @@ process.stdin.on('end', () => {
         $empurrou = $false
         $skipAntes = $env:MENTE_SKIP_POSTINSTALL
         try {
+            # Mente remota extra: conferida antes de tudo (um endereço ou token errado no arquivo não instala pela metade).
+            $menteExtra = Get-MenteExtra
+            if ($menteExtra -is [string]) {
+                Write-Falha ('a Mente extra está mal configurada: ' + $menteExtra) 'Nada foi alterado.' ('corrija as variáveis ENGRAMA_MENTE_EXTRA_* (ou peça o arquivo de instalação de novo) e rode de novo: ' + $COMANDO)
+                return 1
+            }
             # 1. Código de acesso, conferido antes de qualquer mudança (inclusive antes de instalar o Node)
             Write-Etapa 1 'Conferindo o código de acesso (nada na máquina muda nesta etapa)...'
             $conferido = $false
@@ -400,10 +567,8 @@ process.stdin.on('end', () => {
 
             # 3. npmrc temporário (fora do .npmrc da pessoa; apagado no finally) e conferência da licença
             Write-Etapa 3 'Conferindo a licença (credencial num arquivo temporário, apagado no fim)...'
-            $base = $env:TEMP
-            if (-not $base) { $base = [IO.Path]::GetTempPath() }
-            $pastaNpmrc = Join-Path $base ('engrama-instalador-' + [guid]::NewGuid().ToString('N'))
-            New-Item -ItemType Directory -Path $pastaNpmrc | Out-Null
+            $pastaNpmrc = Join-Path (Get-PastaTemporaria) ('engrama-instalador-' + [guid]::NewGuid().ToString('N'))
+            [IO.Directory]::CreateDirectory($pastaNpmrc) | Out-Null
             $npmrc = Join-Path $pastaNpmrc 'npmrc'
             $lido = Invoke-Nativo -Programa $node -Argumentos @('-e', $JsLerDist, $npmrc) -Entrada $codigo -Capturar
             if ($lido.Codigo -ne 0) {
@@ -433,6 +598,16 @@ process.stdin.on('end', () => {
                 return 1
             }
             Clear-Tentativas
+            if ($env:ENGRAMA_INSTALADOR_SO_CONFERIR -eq '1') {
+                # Modo de teste: código, Node e licença conferidos; nada do produto é instalado.
+                if ($menteExtra) {
+                    if (Test-MenteExtra $menteExtra.Url) { Write-Host ('  Mente extra ({0}): respondeu em {1}.' -f $menteExtra.Nome, $menteExtra.Url) }
+                    else { Write-Aviso ('a Mente extra ({0}) não respondeu em {1}.' -f $menteExtra.Nome, $menteExtra.Url) }
+                }
+                Write-Host ''
+                Write-Host 'Conferência pronta (ENGRAMA_INSTALADOR_SO_CONFERIR=1): código, Node.js e licença em ordem. Nada foi instalado.' -ForegroundColor Green
+                return 0
+            }
 
             # 4. git
             Write-Etapa 4 'Conferindo o git...'
@@ -510,8 +685,8 @@ process.stdin.on('end', () => {
             if ($null -eq $skipAntes) { Remove-Item Env:MENTE_SKIP_POSTINSTALL -ErrorAction SilentlyContinue } else { $env:MENTE_SKIP_POSTINSTALL = $skipAntes }
 
             # De volta à pasta da pessoa: os daemons que o instalar-acesso sobe não podem prender a pasta temporária.
-            Pop-Location
             $empurrou = $false
+            Pop-Location
 
             # 8. Mente antiga, licença, memória e conexão das IAs: tudo no próprio Engrama
             Write-Etapa 8 'Configurando: Mente antiga, licença, memória e conexão das IAs...'
@@ -548,6 +723,25 @@ process.stdin.on('end', () => {
             Write-Etapa 9 'Colocando o DelegaAí nas suas IAs e conferindo a máquina...'
             if ((Invoke-Nativo -Programa $delegaai -Argumentos @('instalar')) -ne 0) { Write-Aviso 'não consegui colocar o DelegaAí nas IAs; rode depois: delegaai instalar' }
             $pendente = $false
+            if ($menteExtra) {
+                # Mente remota extra nas IAs (o token vai pelo ambiente que o node herda, nunca como argumento).
+                if (-not (Test-MenteExtra $menteExtra.Url)) { Write-Aviso ('a Mente extra ({0}) não respondeu agora em {1}; as IAs ficam ligadas a ela mesmo assim.' -f $menteExtra.Nome, $menteExtra.Url) }
+                $pacoteEngrama = Join-Path (Join-Path $raiz '@sevinicius') 'engrama'
+                $extra = Invoke-Nativo -Programa $node -Argumentos @('-e', $JsMenteExtra, $pacoteEngrama) -Capturar
+                $nomesIa = @{ claude = 'Claude Code'; codex = 'Codex'; gemini = 'Gemini CLI'; cursor = 'Cursor'; opencode = 'OpenCode' }
+                $ligadas = @()
+                foreach ($linha in @($extra.Saida -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
+                    $partes = $linha -split ' '
+                    $nomeIa = $nomesIa[$partes[0]]
+                    if (-not $nomeIa) { continue }
+                    if ($partes[1] -eq 'ok') { $ligadas += $nomeIa }
+                    elseif ($partes[1] -eq 'ilegivel') { Write-Aviso ('{0}: a configuração não pôde ser lida (JSON/TOML com comentários ou entrada {1} escrita à mão); a Mente extra não foi ligada nela.' -f $nomeIa, $menteExtra.Nome) }
+                    else { Write-Aviso ('{0}: não consegui gravar a configuração da Mente extra.' -f $nomeIa) }
+                }
+                if ($ligadas.Count) { Write-Host ('  {0} Mente extra ({1}, {2}): ligada em {3}' -f [char]0x2713, $menteExtra.Nome, $menteExtra.Url, ($ligadas -join ', ')) }
+                if ($extra.Codigo -eq 3) { Write-Aviso 'nenhuma IA encontrada para ligar a Mente extra; instale uma IA e rode o instalador de novo.' }
+                if ($extra.Codigo -ne 0) { $pendente = $true }
+            }
             # O doctor roda na pasta do usuário e só a parte da máquina aparece (no fim da instalação não há projeto aberto).
             Push-Location -LiteralPath $env:USERPROFILE
             try { $conferencia = Invoke-Nativo -Programa $delegaai -Argumentos @('doctor') -Capturar }
@@ -571,10 +765,16 @@ process.stdin.on('end', () => {
             Write-Host 'Painel da memória: http://127.0.0.1:7474/painel  -  ajuda: delegaai ajuda e engrama help'
             return 0
         }
+        catch {
+            # Erro que nenhuma etapa previu: mostra o motivo (a limpeza do finally não pode escondê-lo).
+            Write-Falha ('erro inesperado: ' + $_.Exception.Message) 'Seus dados não foram tocados; o que as etapas anteriores já fizeram continua feito.' ('rode de novo (repetir é seguro): ' + $COMANDO)
+            return 1
+        }
         finally {
-            if ($empurrou) { Pop-Location }
-            if ($pastaNpmrc -and (Test-Path -LiteralPath $pastaNpmrc)) { Remove-Item -LiteralPath $pastaNpmrc -Recurse -Force -ErrorAction SilentlyContinue }
-            if ($null -eq $skipAntes) { Remove-Item Env:MENTE_SKIP_POSTINSTALL -ErrorAction SilentlyContinue } else { $env:MENTE_SKIP_POSTINSTALL = $skipAntes }
+            # A limpeza nunca derruba o instalador.
+            if ($empurrou) { try { Pop-Location } catch { } }
+            Remove-PastaTemporaria $pastaNpmrc
+            try { if ($null -eq $skipAntes) { Remove-Item Env:MENTE_SKIP_POSTINSTALL -ErrorAction SilentlyContinue } else { $env:MENTE_SKIP_POSTINSTALL = $skipAntes } } catch { }
             $codigo = $null
         }
     }
