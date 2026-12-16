@@ -23,8 +23,9 @@
 #      por 15 minutos (arquivo de tentativas na pasta do usuário).
 #   2. Node.js 20 ou mais novo (instala pelo winget se faltar).
 #   3. Credencial num arquivo npm temporário (o .npmrc da pessoa não é tocado; apagado no fim; a pasta temporária vai
-#      pelo caminho longo, ver Get-PastaTemporaria); confere as versões
-#      fixadas abaixo no registro e a licença com o verificar-acesso dessa versão. Até aqui nada do produto é instalado.
+#      pelo caminho longo, ver Get-PastaTemporaria); confere as versões fixadas abaixo no registro e a licença com o
+#      verificar-acesso dessa versão, rodado do pacote baixado por npm pack (sem dependências, cache do npm próprio na
+#      pasta temporária). Só a recusa da licença conta como tentativa errada. Até aqui nada do produto é instalado.
 #   4. git que funcione (`git --version`; instala pelo winget se faltar).
 #   5. A IA da pessoa: Claude Code, Codex, Gemini CLI, OpenCode ou Cursor (sem nenhuma, instala o Claude Code).
 #   6. Para os daemons e tira do npm global o pacote antigo que fornece os mesmos comandos (dados e Docker ficam).
@@ -239,6 +240,53 @@ for (const [ia, presente, aplicar] of ias) {
 process.exit(!presentes ? 3 : falhou ? 1 : 0);
 '@
 
+    # Abre o arquivo do pacote baixado pelo npm pack (argv[1], tar com gzip) na pasta argv[2]: só os arquivos de package/ (nada fora da pasta, nada com
+    # .. no caminho), sem dependências nem scripts. Sai 0 (abriu e tem o bin do Engrama), 2 (não é gzip), 3 (tar
+    # inválido ou sem o bin) ou 4 (não conseguiu gravar). Não imprime nada.
+    $JsExtrairPacote = @'
+const fs = require('fs');
+const path = require('path');
+const zlib = require('zlib');
+const destino = path.resolve(process.argv[2]);
+const barra = String.fromCharCode(92);
+let dados;
+try { dados = zlib.gunzipSync(fs.readFileSync(process.argv[1])); } catch (_) { process.exit(2); }
+const texto = (b) => b.toString('utf8').replace(/\0[\s\S]*$/, '');
+let pos = 0;
+let longo = null;
+let gravados = 0;
+try {
+  while (pos + 512 <= dados.length) {
+    const cab = dados.subarray(pos, pos + 512);
+    if (cab.every((b) => b === 0)) break;
+    const tamanho = parseInt(texto(cab.subarray(124, 136)).trim() || '0', 8);
+    if (!Number.isFinite(tamanho) || tamanho < 0) process.exit(3);
+    const tipo = cab[156] === 0 ? '0' : String.fromCharCode(cab[156]);
+    const corpo = dados.subarray(pos + 512, pos + 512 + tamanho);
+    pos += 512 + Math.ceil(tamanho / 512) * 512;
+    if (tipo === 'x') {
+      const m = /(?:^|\n)\d+ path=([^\n]*)\n/.exec(corpo.toString('utf8'));
+      if (m) longo = m[1];
+      continue;
+    }
+    if (tipo === 'L') { longo = texto(corpo); continue; }
+    const prefixo = texto(cab.subarray(345, 500));
+    const nome = longo || (prefixo ? prefixo + '/' : '') + texto(cab.subarray(0, 100));
+    longo = null;
+    if (tipo !== '0' && tipo !== '5') continue;
+    const partes = nome.split('/').filter((p) => p && p !== '.');
+    if (partes[0] !== 'package' || partes.some((p) => p === '..' || p.includes(':') || p.includes(barra))) continue;
+    const alvo = path.join(destino, ...partes);
+    if (!alvo.startsWith(destino + path.sep)) continue;
+    if (tipo === '5') { fs.mkdirSync(alvo, { recursive: true }); continue; }
+    fs.mkdirSync(path.dirname(alvo), { recursive: true });
+    fs.writeFileSync(alvo, corpo);
+    gravados++;
+  }
+} catch (_) { process.exit(4); }
+process.exit(gravados && fs.existsSync(path.join(destino, 'package', 'bin', 'mente-global.cjs')) ? 0 : 3);
+'@
+
     function Write-Etapa([int]$Numero, [string]$Texto) {
         Write-Host ('[{0}/9] {1}' -f $Numero, $Texto) -ForegroundColor Cyan
     }
@@ -315,11 +363,16 @@ process.exit(!presentes ? 3 : falhou ? 1 : 0);
 
     # Roda um programa nativo. O PowerShell 5.1 não para em código de saída de programa nativo (nem com 'Stop') e,
     # com 'Stop', transforma stderr redirecionado em erro: por isso 'Continue' aqui e o código de saída devolvido.
-    # -Entrada vai pela entrada padrão (nunca como argumento). Sem -Capturar a saída vai para a tela e volta só o código.
+    # -Entrada vai pela entrada padrão (nunca como argumento). Sem -Capturar a saída vai para a tela e volta só o código;
+    # com -SoErros, só a saída de erro vai para a tela (a normal é descartada).
     function Invoke-Nativo {
-        param([string]$Programa, [string[]]$Argumentos = @(), [string]$Entrada, [switch]$Capturar)
+        param([string]$Programa, [string[]]$Argumentos = @(), [string]$Entrada, [switch]$Capturar, [switch]$SoErros)
         $ErrorActionPreference = 'Continue'
         $temEntrada = $PSBoundParameters.ContainsKey('Entrada')
+        if ($SoErros) {
+            if ($temEntrada) { $Entrada | & $Programa @Argumentos | Out-Null } else { & $Programa @Argumentos | Out-Null }
+            return $LASTEXITCODE
+        }
         if ($Capturar) {
             if ($temEntrada) { $saida = $Entrada | & $Programa @Argumentos 2>$null } else { $saida = & $Programa @Argumentos 2>$null }
             return [pscustomobject]@{ Codigo = $LASTEXITCODE; Saida = (@($saida) -join "`n") }
@@ -552,13 +605,11 @@ process.exit(!presentes ? 3 : falhou ? 1 : 0);
             }
             $node = (Get-Command 'node.exe').Source
             $comandoNpm = Get-Command 'npm.cmd' -ErrorAction SilentlyContinue
-            $comandoNpx = Get-Command 'npx.cmd' -ErrorAction SilentlyContinue
-            if (-not $comandoNpm -or -not $comandoNpx) {
+            if (-not $comandoNpm) {
                 Write-Falha 'o npm não foi encontrado junto do Node.js.' 'Nada do Engrama foi alterado.' ('reinstale o Node.js LTS (ele traz o npm), abra um PowerShell novo e rode de novo: ' + $COMANDO)
                 return 1
             }
             $npm = $comandoNpm.Source
-            $npx = $comandoNpx.Source
             # Vazio num npm sem a opção; senão, --allow-scripts=<SCRIPTS_PERMITIDOS>.
             $permitir = @()
             $temAllowScripts = Test-NpmAllowScripts $npm
@@ -578,7 +629,7 @@ process.exit(!presentes ? 3 : falhou ? 1 : 0);
             # Etapas 3 a 7 com a pasta do npmrc como pasta atual: um .npmrc de projeto na pasta da pessoa venceria o --userconfig.
             Push-Location -LiteralPath $pastaNpmrc
             $empurrou = $true
-            # O npx também instala o pacote (no cache dele): sem isto, o postinstall criaria um banco e subiria daemons.
+            # A instalação da etapa 7 não roda o postinstall (criaria um banco e subiria daemons): a configuração é a etapa 8.
             $env:MENTE_SKIP_POSTINSTALL = '1'
             $alvos = @()
             foreach ($pacote in $VERSOES.Keys) {
@@ -591,10 +642,33 @@ process.exit(!presentes ? 3 : falhou ? 1 : 0);
                 }
                 $alvos += $alvo
             }
-            $verificado = Invoke-Nativo -Programa $npx -Argumentos (@('--userconfig', $npmrc, '--loglevel=warn') + $permitir + @('-y', '-p', ('@sevinicius/engrama@' + $VERSOES['@sevinicius/engrama']), 'engrama', 'verificar-acesso')) -Entrada $codigo
-            if ($verificado -ne 0) {
+            # Licença: o verificar-acesso da versão fixada, rodado do próprio pacote (npm pack: só o arquivo do pacote, sem as dependências
+            # nem scripts, num cache do npm dentro da pasta temporária). Antes era o npx, que instalava a árvore inteira no
+            # cache do npm da pessoa: um cache travado (EPERM) ou uma dependência que não instalava virava "licença recusada".
+            $pastaPacote = Join-Path $pastaNpmrc 'pacote'
+            $pastaBaixado = Join-Path $pastaNpmrc 'baixado'
+            [IO.Directory]::CreateDirectory($pastaBaixado) | Out-Null
+            $baixado = Invoke-Nativo -Programa $npm -Argumentos @('pack', ('@sevinicius/engrama@' + $VERSOES['@sevinicius/engrama']), '--userconfig', $npmrc, '--cache', (Join-Path $pastaNpmrc 'cache'), '--pack-destination', $pastaBaixado, '--ignore-scripts', '--loglevel=error') -SoErros
+            $tgz = $null
+            if ([IO.Directory]::Exists($pastaBaixado)) { $tgz = @([IO.Directory]::GetFiles($pastaBaixado)) | Select-Object -First 1 }
+            if ($baixado -ne 0 -or -not $tgz) {
+                Write-Falha 'não consegui baixar o pacote do Engrama para conferir a licença (o código não foi recusado; detalhes acima).' 'Nada do Engrama foi alterado.' ('confira a internet (e o proxy ou o antivírus, se houver) e rode de novo: ' + $COMANDO)
+                return 1
+            }
+            $aberto = Invoke-Nativo -Programa $node -Argumentos @('-e', $JsExtrairPacote, $tgz, $pastaPacote)
+            if ($aberto -ne 0) {
+                Write-Falha ('não consegui abrir o pacote do Engrama para conferir a licença (código {0}; o código de acesso não foi recusado).' -f $aberto) 'Nada do Engrama foi alterado.' ('confira o espaço e a permissão da pasta temporária e rode de novo: ' + $COMANDO)
+                return 1
+            }
+            # Sai 1 só quando recusa (o motivo é a linha logo acima); outro código é falha ao conferir, não recusa.
+            $verificado = Invoke-Nativo -Programa $node -Argumentos @((Join-Path (Join-Path (Join-Path $pastaPacote 'package') 'bin') 'mente-global.cjs'), 'verificar-acesso') -Entrada $codigo
+            if ($verificado -eq 1) {
                 Add-FalhaTentativa | Out-Null
                 Write-Falha 'a licença foi recusada (o motivo está na linha acima).' 'Nada do Engrama foi alterado.' ('peça um código novo a quem enviou o seu acesso e rode de novo: ' + $COMANDO)
+                return 1
+            }
+            if ($verificado -ne 0) {
+                Write-Falha ('não consegui conferir a licença (o Engrama terminou com o código {0}; o código de acesso não foi recusado).' -f $verificado) 'Nada do Engrama foi alterado.' ('rode de novo: ' + $COMANDO)
                 return 1
             }
             Clear-Tentativas

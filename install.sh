@@ -135,6 +135,53 @@ process.stdin.on('end', () => {
 });
 FIM_JS
 
+# Abre o arquivo do pacote baixado pelo npm pack (argv[1], tar com gzip) na pasta argv[2]: só os arquivos de package/ (nada fora da pasta, nada com
+# .. no caminho), sem dependências nem scripts. Sai 0 (abriu e tem o bin do Engrama), 2 (não é gzip), 3 (tar
+# inválido ou sem o bin) ou 4 (não conseguiu gravar). Não imprime nada.
+IFS= read -r -d '' JS_EXTRAIR_PACOTE <<'FIM_JS' || true
+const fs = require('fs');
+const path = require('path');
+const zlib = require('zlib');
+const destino = path.resolve(process.argv[2]);
+const barra = String.fromCharCode(92);
+let dados;
+try { dados = zlib.gunzipSync(fs.readFileSync(process.argv[1])); } catch (_) { process.exit(2); }
+const texto = (b) => b.toString('utf8').replace(/\0[\s\S]*$/, '');
+let pos = 0;
+let longo = null;
+let gravados = 0;
+try {
+  while (pos + 512 <= dados.length) {
+    const cab = dados.subarray(pos, pos + 512);
+    if (cab.every((b) => b === 0)) break;
+    const tamanho = parseInt(texto(cab.subarray(124, 136)).trim() || '0', 8);
+    if (!Number.isFinite(tamanho) || tamanho < 0) process.exit(3);
+    const tipo = cab[156] === 0 ? '0' : String.fromCharCode(cab[156]);
+    const corpo = dados.subarray(pos + 512, pos + 512 + tamanho);
+    pos += 512 + Math.ceil(tamanho / 512) * 512;
+    if (tipo === 'x') {
+      const m = /(?:^|\n)\d+ path=([^\n]*)\n/.exec(corpo.toString('utf8'));
+      if (m) longo = m[1];
+      continue;
+    }
+    if (tipo === 'L') { longo = texto(corpo); continue; }
+    const prefixo = texto(cab.subarray(345, 500));
+    const nome = longo || (prefixo ? prefixo + '/' : '') + texto(cab.subarray(0, 100));
+    longo = null;
+    if (tipo !== '0' && tipo !== '5') continue;
+    const partes = nome.split('/').filter((p) => p && p !== '.');
+    if (partes[0] !== 'package' || partes.some((p) => p === '..' || p.includes(':') || p.includes(barra))) continue;
+    const alvo = path.join(destino, ...partes);
+    if (!alvo.startsWith(destino + path.sep)) continue;
+    if (tipo === '5') { fs.mkdirSync(alvo, { recursive: true }); continue; }
+    fs.mkdirSync(path.dirname(alvo), { recursive: true });
+    fs.writeFileSync(alvo, corpo);
+    gravados++;
+  }
+} catch (_) { process.exit(4); }
+process.exit(gravados && fs.existsSync(path.join(destino, 'package', 'bin', 'mente-global.cjs')) ? 0 : 3);
+FIM_JS
+
 # Liga as IAs da pessoa a uma Mente remota extra (além da local), com o nome de servidor MCP próprio: usa os leitores de
 # config do pacote instalado em argv[1] (JSON com BOM, recuo e números preservados; bloco com marcadores no TOML do
 # Codex). Endereço, token e nome vêm do ambiente (ENGRAMA_MENTE_EXTRA_URL, _TOKEN, _NOME): o token nunca é argumento
@@ -411,8 +458,17 @@ conferir_acesso() {
     npm_visto=1
     if npm_tem_allow_scripts; then PERMITIR=("--allow-scripts=$SCRIPTS_PERMITIDOS"); fi
   fi
-  if ! entregar_codigo | npx --userconfig "$npmrc" --loglevel=warn ${PERMITIR[@]+"${PERMITIR[@]}"} -y -p "${PACOTES[0]}" engrama verificar-acesso; then return 16; fi
-  return 0
+  # Licença: o verificar-acesso da versão fixada, rodado do próprio pacote (npm pack: só o arquivo do pacote, sem as dependências nem
+  # scripts, num cache do npm dentro da pasta temporária). Sai 1 só quando recusa; outra falha não é recusa (17).
+  rm -rf "$pasta_npmrc/pacote" "$pasta_npmrc/baixado"
+  mkdir -p "$pasta_npmrc/baixado" || return 17
+  npm pack "${PACOTES[0]}" --userconfig "$npmrc" --cache "$pasta_npmrc/cache" --pack-destination "$pasta_npmrc/baixado" --ignore-scripts --loglevel=error >/dev/null || return 17
+  local tgz
+  tgz=$(ls -d "$pasta_npmrc/baixado"/* 2>/dev/null | head -n 1)
+  if [ -z "$tgz" ]; then return 17; fi
+  node -e "$JS_EXTRAIR_PACOTE" "$tgz" "$pasta_npmrc/pacote" || return 17
+  entregar_codigo | node "$pasta_npmrc/pacote/package/bin/mente-global.cjs" verificar-acesso
+  case $? in 0) return 0 ;; 1) return 16 ;; *) return 17 ;; esac
 }
 
 principal() {
@@ -441,7 +497,7 @@ principal() {
       "instale o Node.js LTS (https://nodejs.org, o nvm ou o gerenciador de pacotes do sistema) e rode de novo: $COMANDO"
     return 1
   fi
-  if ! tem npm || ! tem npx; then
+  if ! tem npm; then
     falha 'o npm não foi encontrado junto do Node.js.' 'Nada foi alterado.' "instale o npm e rode de novo: $COMANDO"
     return 1
   fi
@@ -462,7 +518,7 @@ principal() {
 
   # 2. Código de acesso e licença, conferidos antes de qualquer mudança
   etapa 2 'Conferindo o código de acesso e a licença (nada na máquina muda nesta etapa)...'
-  # O npx também instala o pacote (no cache dele): sem isto, o postinstall criaria um banco e subiria daemons.
+  # A instalação da etapa 5 não roda o postinstall (criaria um banco e subiria daemons): a configuração é a etapa 6.
   export MENTE_SKIP_POSTINSTALL=1
   local espera motivo texto proxima
   while :; do
@@ -489,6 +545,11 @@ principal() {
       14)
         falha 'o código foi aceito, mas a versão que este instalador fixa não está no registro.' 'Nada foi alterado.' \
           "avise quem enviou o seu acesso; depois rode de novo: $COMANDO"
+        return 1
+        ;;
+      17)
+        falha 'não consegui baixar ou abrir o pacote do Engrama para conferir a licença (o código não foi recusado; detalhes acima).' 'Nada foi alterado.' \
+          "confira a internet (e o proxy, se houver) e rode de novo: $COMANDO"
         return 1
         ;;
       15)
