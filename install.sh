@@ -39,7 +39,7 @@ set -u
 
 COMANDO="${ENGRAMA_INSTALADOR_COMANDO:-curl -fsSL https://raw.githubusercontent.com/sevinicius/engrama-instalador/main/install.sh | bash}"
 # Versões fixadas desta edição do instalador (as mesmas do install.ps1; o teste do repositório confere).
-PACOTES=('@sevinicius/engrama@0.14.0-alpha.7' '@sevinicius/delegaai@0.5.0')
+PACOTES=('@sevinicius/engrama@0.14.0-alpha.8' '@sevinicius/delegaai@0.6.0')
 # Scripts de instalação liberados no npm 11.16+ (o mesmo no install.ps1). O npm 12 bloqueia os que não estão aqui e o
 # 11 roda com aviso. sharp: baixa o binário que o modelo de embeddings usa (sem ele a memória não carrega o modelo);
 # protobufjs: só confere a versão; @sevinicius/engrama: o postinstall, que o instalador pula (MENTE_SKIP_POSTINSTALL).

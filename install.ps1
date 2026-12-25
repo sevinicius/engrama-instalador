@@ -45,7 +45,7 @@ $engramaResultado = & {
     $COMANDO = 'irm https://raw.githubusercontent.com/sevinicius/engrama-instalador/main/install.ps1 | iex'
     if ($env:ENGRAMA_INSTALADOR_COMANDO) { $COMANDO = $env:ENGRAMA_INSTALADOR_COMANDO }
     # Versões fixadas desta edição do instalador (o publicar.cjs confere que a do Engrama é a do package.json).
-    $VERSOES = [ordered]@{ '@sevinicius/engrama' = '0.14.0-alpha.7'; '@sevinicius/delegaai' = '0.5.0' }
+    $VERSOES = [ordered]@{ '@sevinicius/engrama' = '0.14.0-alpha.8'; '@sevinicius/delegaai' = '0.6.0' }
     # Scripts de instalação liberados no npm 11.16+ (o mesmo no install.sh). O npm 12 bloqueia os que não estão aqui e
     # o 11 roda com aviso. sharp: baixa o binário que o modelo de embeddings usa (sem ele a memória não carrega o
     # modelo); protobufjs: só confere a versão; @sevinicius/engrama: o postinstall, que o instalador pula.
